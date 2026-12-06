@@ -543,7 +543,7 @@ public class BMSPlayer extends MainState {
 					}				
 				}
 				
-				if (resource.mediaLoadFinished() && micronow > (skin.getLoadstart() + skin.getLoadend()) * 1000
+				if (resource.mediaLoadFinished() && bga.prepareImages() && micronow > (skin.getLoadstart() + skin.getLoadend()) * 1000
 						&& micronow - startpressedtime > 1000000) {
 					if(config.isChartPreview()) {
 						timer.setTimerOff(141);
@@ -552,11 +552,6 @@ public class BMSPlayer extends MainState {
 						}
 					}
 					bga.prepare(this);
-					final long mem = Runtime.getRuntime().freeMemory();
-					System.gc();
-					final long cmem = Runtime.getRuntime().freeMemory();
-					Logger.getGlobal().info("current free memory : " + (cmem / (1024 * 1024)) + "MB , disposed : "
-							+ ((cmem - mem) / (1024 * 1024)) + "MB");
 					state = STATE_READY;
 					timer.setTimerOn(TIMER_READY);
 					play(PLAY_READY);
@@ -593,7 +588,8 @@ public class BMSPlayer extends MainState {
 				control.setEnableCursor(false);
 				practice.processInput(input);
 
-				if (input.getKeyState(0) && resource.mediaLoadFinished() &&  micronow > (skin.getLoadstart() + skin.getLoadend()) * 1000
+				if (resource.mediaLoadFinished() && bga.prepareImages() && input.getKeyState(0)
+						&& micronow > (skin.getLoadstart() + skin.getLoadend()) * 1000
 						&& micronow - startpressedtime > 1000000) {
 					PracticeProperty property = practice.getPracticeProperty();
 					control.setEnableControl(true);

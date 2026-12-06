@@ -2,8 +2,8 @@ package bms.player.beatoraja.play.bga;
 
 import java.nio.file.Path;
 import java.util.*;
-import java.util.logging.Logger;
 
+import bms.model.Layer;
 import bms.model.TimeLine;
 import bms.player.beatoraja.PixmapResourcePool;
 import bms.player.beatoraja.song.SongResource;
@@ -17,6 +17,7 @@ import com.badlogic.gdx.graphics.Texture;
  * @author exch
  */
 public class BGImageProcessor {
+	private static final long PREPARE_BUDGET_NANOS = 2_000_000;
 	/** Point-in-time summary of BGA image resources. */
 	public record MemoryStatistics(int pixmapCount, long estimatedPixmapBytes, int textureCount,
 			long estimatedTextureBytes, int songResourceCount) {
@@ -30,17 +31,17 @@ public class BGImageProcessor {
 	/**
 	 * BGイメージのキャッシュ
 	 */
-	private Texture[] bgacache;
-	/**
-	 * キャッシュされているBGイメージID
-	 */
-	private int[] bgacacheid;
+	private final LinkedHashMap<Pixmap, Texture> bgacache = new LinkedHashMap<>(16, 0.75f, true);
+	private final int cacheSize;
+	private TimeLine[] preparedTimelines;
+	private Pixmap[] preparedImages = new Pixmap[0];
+	private int preparedCount;
+	private boolean preparationStarted;
 
 	private final PixmapResourcePool cache;
 
 	public BGImageProcessor(int size, int maxgen) {
-		bgacache = new Texture[size];
-		bgacacheid = new int[size];
+		cacheSize = size;
 		cache = new PixmapResourcePool(maxgen) {
 
 			protected Pixmap convert(Pixmap pixmap) {
@@ -70,7 +71,7 @@ public class BGImageProcessor {
 
 	private void put(int id, Pixmap pixmap) {
 		if(id >= bgamap.length) {
-			bgamap = Arrays.copyOf(bgamap, id + 1);
+			bgamap = Arrays.copyOf(bgamap, Math.max(id + 1, bgamap.length * 2));
 		}
 		bgamap[id] = pixmap;
 	}
@@ -87,11 +88,9 @@ public class BGImageProcessor {
 		PixmapResourcePool.MemoryStatistics pixmaps = cache.getMemoryStatistics();
 		int textureCount = 0;
 		long textureBytes = 0;
-		for (Texture texture : bgacache) {
-			if (texture != null) {
-				textureCount++;
-				textureBytes += (long) texture.getWidth() * texture.getHeight() * Integer.BYTES;
-			}
+		for (Texture texture : bgacache.values()) {
+			textureCount++;
+			textureBytes += (long) texture.getWidth() * texture.getHeight() * Integer.BYTES;
 		}
 		return new MemoryStatistics(pixmaps.pixmapCount(), pixmaps.estimatedNativeBytes(), textureCount,
 				textureBytes, pixmaps.songResourceCount());
@@ -101,65 +100,88 @@ public class BGImageProcessor {
 	 * BGAの初期データをあらかじめキャッシュする
 	 */
 	public void prepare(TimeLine[] timelines) {
-		long l = System.currentTimeMillis();
-		Arrays.fill(bgacacheid, -1);
-		for (Texture bga : bgacache) {
-			if (bga != null) {
-				bga.dispose();
-			}
+		while (!prepareStep(timelines)) {
+			// Callers outside the loading screen still prepare synchronously.
 		}
-		Arrays.fill(bgacache, null);
+		preparedCount = 0;
+		preparationStarted = false;
+	}
 
-		int count = 0;
+	void planPreparation(TimeLine[] timelines) {
+		LinkedHashSet<Pixmap> images = new LinkedHashSet<>();
 		for (TimeLine tl : timelines) {
-			int bga = tl.getBGA();
-			if (bga >= 0 && bgacache[bga % bgacache.length] == null && bga < bgamap.length && bgamap[bga] != null) {
-				getTexture(bga);
-				count++;
+			addImage(images, tl.getBGA());
+			addImage(images, tl.getLayer());
+			for (Layer layer : tl.getEventlayer()) {
+				if (layer.event.type == Layer.EventType.MISS && layer.sequence.length > 0) {
+					for (Layer.Sequence frame : layer.sequence[0]) {
+						addImage(images, frame.id);
+					}
+				}
 			}
+			if (images.size() == cacheSize) break;
+		}
+		preparedImages = images.toArray(Pixmap[]::new);
+		preparedCount = 0;
+		preparationStarted = false;
+		preparedTimelines = timelines;
+	}
 
-			bga = tl.getLayer();
-			if (bga >= 0 && bgacache[bga % bgacache.length] == null && bga < bgamap.length && bgamap[bga] != null) {
-				getTexture(bga);
-				count++;
+	private void addImage(Set<Pixmap> images, int id) {
+		if (images.size() < cacheSize && id >= 0 && id < bgamap.length && bgamap[id] != null) {
+			images.add(bgamap[id]);
+		}
+	}
+
+	boolean prepareStep(TimeLine[] timelines) {
+		if (preparedTimelines != timelines) {
+			planPreparation(timelines);
+		}
+		if (!preparationStarted) {
+			preparationStarted = true;
+			bgacache.entrySet().removeIf(entry -> {
+				if (!entry.getKey().isDisposed()) return false;
+				entry.getValue().dispose();
+				return true;
+			});
+			for (Pixmap image : preparedImages) {
+				bgacache.get(image);
 			}
 		}
-		Logger.getGlobal().info(
-				"BGAデータの事前Texture化 - BGAデータ数:" + count + " time(ms):" + (System.currentTimeMillis() - l));
+		long deadline = System.nanoTime() + PREPARE_BUDGET_NANOS;
+		while (preparedCount < preparedImages.length) {
+			getTexture(preparedImages[preparedCount++]);
+			if (System.nanoTime() >= deadline) break;
+		}
+		return preparedCount == preparedImages.length;
 	}
 
 	public Texture getTexture(int id) {
-		final int cid = id % bgacache.length;
-		// BGイメージキャッシュにTextureがある場合
-		if (bgacacheid[cid] == id) {
-			return bgacache[cid];
-		}
-		// BGイメージキャッシュにTextureがない場合
-		if (id < bgamap.length && bgamap[id] != null){
-			if(bgacache[cid] == null) {
-				bgacache[cid] = new Texture(bgamap[id]);				
-			} else if(bgacache[cid].getWidth() != bgamap[id].getWidth() || bgacache[cid].getHeight() != bgamap[id].getHeight()){
-				bgacache[cid].dispose();
-				bgacache[cid] = new Texture(bgamap[id]);				
-			} else {
-				bgacache[cid].draw(bgamap[id], 0, 0);
+		return id >= 0 && id < bgamap.length && bgamap[id] != null ? getTexture(bgamap[id]) : null;
+	}
+
+	private Texture getTexture(Pixmap pixmap) {
+		Texture texture = bgacache.get(pixmap);
+		if (texture == null) {
+			if (bgacache.size() == cacheSize) {
+				var entries = bgacache.values().iterator();
+				entries.next().dispose();
+				entries.remove();
 			}
-			bgacacheid[cid] = id;
-			return bgacache[cid];
+			texture = new Texture(pixmap);
+			bgacache.put(pixmap, texture);
 		}
-		return null;
+		return texture;
 	}
 
 	/**
 	 * リソースを開放する
 	 */
 	public void dispose() {
-		for (Texture bga : bgacache) {
-			if (bga != null) {
-				bga.dispose();
-			}
+		for (Texture bga : bgacache.values()) {
+			bga.dispose();
 		}
-		bgacache = new Texture[0];
+		bgacache.clear();
 
 		cache.dispose();
 	}	

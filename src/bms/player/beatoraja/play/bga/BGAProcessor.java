@@ -3,6 +3,7 @@ package bms.player.beatoraja.play.bga;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
 
 import bms.model.Layer.Sequence;
@@ -18,6 +19,7 @@ import bms.player.beatoraja.video.VideoFormat;
 import bms.player.beatoraja.video.VideoProcessor;
 import bms.player.beatoraja.song.SongResource;
 import bms.player.beatoraja.song.SongResources;
+import bms.player.beatoraja.song.archive.SongArchives;
 
 import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.graphics.*;
@@ -31,6 +33,7 @@ import com.badlogic.gdx.utils.Array;
  * @author exch
  */
 public final class BGAProcessor {
+	private static final long MOVIE_LOOKAHEAD_MILLIS = 5000;
 	/** Point-in-time estimate for BGA image and movie resources. */
 	public record MemoryStatistics(BGImageProcessor.MemoryStatistics images, int movieCount,
 			long retainedMovieBytes, int movieResourceCount) {
@@ -73,6 +76,7 @@ public final class BGAProcessor {
 
 	private TimeLine[] timelines;
 	private int pos;
+	private int moviePreloadPos;
 	private TextureRegion image;
 	private Rectangle tmpRect = new Rectangle();
 	
@@ -120,8 +124,9 @@ public final class BGAProcessor {
 		int id = 0;
 
 		Array<TimeLine> tls = new Array<TimeLine>();
+		movies = new VideoProcessor[model != null ? model.getBgaList().length : 0];
 
-		if(model != null) {
+		if(model != null && movies.length > 0) {
 			for(TimeLine tl : model.getAllTimeLines()) {
 				if(tl.getBGA() != -1 || tl.getLayer() != -1 || tl.getEventlayer().length > 0) {
 					tls.add(tl);
@@ -130,15 +135,20 @@ public final class BGAProcessor {
 
 			// BMS格納ディレクトリ
 			SongResource directory = chartResource.parent();
+			Predicate<SongResource> archiveEntries = null;
+			try {
+				archiveEntries = SongArchives.indexEntries(directory);
+			} catch (IOException e) {
+				Logger.getGlobal().warning(e.getMessage());
+			}
 
-			movies = new VideoProcessor[model.getBgaList().length];
 			for (String name : model.getBgaList()) {
 				if (progress == 1) {
 					break;
 				}
 				SongResource f = null;
 				try {
-					if (directory.resolve(name).exists()) {
+					if (exists(directory.resolve(name), archiveEntries)) {
 						final int index = name.lastIndexOf('.');
 						String fex = null;
 						if (index != -1) {
@@ -149,7 +159,7 @@ public final class BGAProcessor {
 								name = name.substring(0, index);
 								for (String mov : VideoFormat.getAllExtensions()) {
 									final SongResource mpgfile = directory.resolve(name + "." + mov);
-									if (mpgfile.exists()) {
+									if (exists(mpgfile, archiveEntries)) {
 										f = mpgfile;
 										break;
 									}
@@ -158,7 +168,7 @@ public final class BGAProcessor {
 								name = name.substring(0, index);
 								for (String pic : BGImageProcessor.pic_extension) {
 									final SongResource picfile = directory.resolve(name + "." + pic);
-									if (picfile.exists()) {
+									if (exists(picfile, archiveEntries)) {
 										f = picfile;
 										break;
 									}
@@ -175,7 +185,7 @@ public final class BGAProcessor {
 						}
 						for (String mov : VideoFormat.getAllExtensions()) {
 							final SongResource mpgfile = directory.resolve(name + "." + mov);
-							if (mpgfile.exists()) {
+							if (exists(mpgfile, archiveEntries)) {
 								f = mpgfile;
 								break;
 							}
@@ -183,7 +193,7 @@ public final class BGAProcessor {
 						if (f == null) {
 							for (String mov : BGImageProcessor.pic_extension) {
 								final SongResource picfile = directory.resolve(name + "." + mov);
-								if (picfile.exists()) {
+								if (exists(picfile, archiveEntries)) {
 									f = picfile;
 									break;
 								}
@@ -202,7 +212,7 @@ public final class BGAProcessor {
 								SongResource movieResource = f;
 								VideoProcessor mm = mpgresource.get(f.cacheKey(), () -> {
 									FFmpegProcessor processor = new FFmpegProcessor(config.getFrameskip());
-									processor.create(movieResource);
+									processor.create(movieResource, false);
 									return processor;
 								});
 								movies[id] = mm;
@@ -214,8 +224,7 @@ public final class BGAProcessor {
 							}
 						}
 					}
-					if(isMovie) {
-					} else {
+					if(!isMovie) {
 						cache.put(id, f);
 					}
 				}
@@ -225,11 +234,32 @@ public final class BGAProcessor {
 			}
 		}
 		timelines = tls.toArray(TimeLine.class);
+		cache.planPreparation(timelines);
+		moviePreloadPos = 0;
+		preloadMovies(0);
 
 		disposeOld();
 
 		Logger.getGlobal().info("BGAファイル読み込み完了。BGA数:" + id);
 		progress = 1;
+	}
+
+	private static boolean exists(SongResource resource, Predicate<SongResource> archiveEntries) throws IOException {
+		return archiveEntries != null ? archiveEntries.test(resource) : resource.exists();
+	}
+
+	private void preloadMovies(long time) {
+		while (moviePreloadPos < timelines.length && timelines[moviePreloadPos].getTime() - time <= MOVIE_LOOKAHEAD_MILLIS) {
+			TimeLine timeline = timelines[moviePreloadPos++];
+			preloadMovie(timeline.getBGA());
+			preloadMovie(timeline.getLayer());
+		}
+	}
+
+	private void preloadMovie(int id) {
+		if (id >= 0 && id < movies.length && movies[id] instanceof FFmpegProcessor movie) {
+			movie.preload();
+		}
 	}
 
 	public void abort() {
@@ -264,6 +294,10 @@ public final class BGAProcessor {
 		time = 0;		
 	}
 
+	public boolean prepareImages() {
+		return timelines == null || cache.prepareStep(timelines);
+	}
+
 	private void resetCurrentlyPlayingBGA() {
 		playingbgaid = -1;
 		playinglayerid = -1;
@@ -290,6 +324,7 @@ public final class BGAProcessor {
 			this.time = -1;
 			return;
 		}
+		preloadMovies(time);
 		for (int i = pos; i < timelines.length; i++) {
 			final TimeLine tl = timelines[i];
 			if (tl.getTime() > time) {

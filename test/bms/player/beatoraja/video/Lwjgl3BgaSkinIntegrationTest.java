@@ -27,6 +27,7 @@ import bms.model.*;
 import bms.player.beatoraja.*;
 import bms.player.beatoraja.play.SkinBGA;
 import bms.player.beatoraja.play.bga.BGAProcessor;
+import bms.player.beatoraja.play.bga.BGImageProcessor;
 import bms.player.beatoraja.skin.*;
 import bms.player.beatoraja.skin.Skin.SkinObjectRenderer;
 import bms.player.beatoraja.song.SongResources;
@@ -87,6 +88,7 @@ public final class Lwjgl3BgaSkinIntegrationTest {
         final Path[] fixtures;
         final Path output;
         final int cycles;
+        Path temporaryMovie;
         final ConcurrentLinkedQueue<Runnable> held = new ConcurrentLinkedQueue<>();
         final AtomicBoolean holdUploads = new AtomicBoolean();
         SpriteBatch batch;
@@ -122,18 +124,24 @@ public final class Lwjgl3BgaSkinIntegrationTest {
             check(ShaderManager.getShader("bilinear") != null, "Bilinear shader compiles on the real GL backend");
             var transparent = new Pixmap(16, 16, Pixmap.Format.RGBA8888);
             Path stillImage = output.resolve("generated-transparent.png");
+            Path solidImage = output.resolve("generated-solid.png");
+            Path lateMovie = output.resolve("late.avi");
             try {
                 transparent.setColor(0, 0, 0, 0); transparent.fill();
                 PixmapIO.writePNG(new com.badlogic.gdx.files.FileHandle(stillImage.toFile()), transparent);
+                transparent.setColor(Color.WHITE); transparent.fill();
+                PixmapIO.writePNG(new com.badlogic.gdx.files.FileHandle(solidImage.toFile()), transparent);
             } finally { transparent.dispose(); }
-            writeZipFixture(SongArchives.archivePath(fixtures[3]), fixtures[2], stillImage);
+            Files.copy(fixtures[2], lateMovie, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            writeZipFixture(SongArchives.archivePath(fixtures[3]), fixtures[2], stillImage, lateMovie);
+            verifyImageCache(stillImage, solidImage);
             baseline = ledger.liveCount();
             inputStreamBaseline = inputStreamCount();
             newScene();
         }
-        private void writeZipFixture(Path archive, Path movie, Path stillImage) throws IOException {
+        private void writeZipFixture(Path archive, Path... files) throws IOException {
             try (var zip = new ZipOutputStream(Files.newOutputStream(archive))) {
-                for (Path file : List.of(movie, stillImage)) {
+                for (Path file : files) {
                     zip.putNextEntry(new ZipEntry("set/" + file.getFileName()));
                     Files.copy(file, zip);
                     zip.closeEntry();
@@ -143,9 +151,35 @@ public final class Lwjgl3BgaSkinIntegrationTest {
                 zip.closeEntry();
             }
         }
+
+        private void verifyImageCache(Path first, Path second) {
+            var images = new BGImageProcessor(256, 1);
+            try {
+                images.put(1, first);
+                images.put(257, second);
+                var timeline = new TimeLine(0, 0, Mode.BEAT_7K.key);
+                timeline.setBGA(1);
+                var miss = new bms.model.Layer(new bms.model.Layer.Event(bms.model.Layer.EventType.MISS, 1),
+                        new bms.model.Layer.Sequence[][] {{new bms.model.Layer.Sequence(0, 257)}});
+                timeline.setEventlayer(new bms.model.Layer[] {miss});
+                images.prepare(new TimeLine[] {timeline});
+                check(images.getMemoryStatistics().textureCount() == 2, "Static BGA and miss image both preloaded");
+                Texture background = images.getTexture(1), layer = images.getTexture(257);
+                check(background != layer && background == images.getTexture(1) && layer == images.getTexture(257),
+                        "Previously colliding IDs keep distinct textures across alternating draws");
+                images.clear();
+                images.put(1, first);
+                images.put(257, second);
+                images.prepare(new TimeLine[] {timeline});
+                check(background == images.getTexture(1) && layer == images.getTexture(257),
+                        "Chart reload reuses unchanged textures");
+            } finally {
+                images.dispose();
+            }
+        }
         private void newScene() {
             scene = new Scene();
-            try { scene.initialize(fixtures[cycle % fixtures.length], renderer); }
+            try { scene.initialize(fixtures[cycle % fixtures.length], renderer, true); }
             catch (Exception e) { throw new AssertionError(e); }
             movieTime = 0; phase = 0; deadline = System.nanoTime() + 15_000_000_000L;
         }
@@ -212,14 +246,14 @@ public final class Lwjgl3BgaSkinIntegrationTest {
                     "Fixture exercises the expected packed or padded rows: " + fixture);
             check(((ByteBuffer) converted.image[0]).isDirect() && ((Pixmap) get(scene.worker, "pixmap")).getPixels().isDirect(),
                     "Converted pixels and Pixmap both use direct buffers");
-            check(inputStreamCount() == inputStreamBaseline + (archived ? 1 : 0),
-                    "Only archived videos use JavaCV's InputStream route: " + fixture);
-            long retained = scene.movie.getRetainedMovieBytes();
+            check(inputStreamCount() == inputStreamBaseline, "Movies use seekable files: " + fixture);
+            temporaryMovie = (Path) get(scene.worker, "temporaryMovie");
             try {
-                check(retained == (archived ? SongResources.fromPath(fixture).size() : 0),
-                        "Only archived videos retain compressed bytes: " + fixture);
+                check(archived ? temporaryMovie != null && Files.size(temporaryMovie) == SongResources.fromPath(fixture).size()
+                        : temporaryMovie == null, "Only archive movies need a private seekable copy: " + fixture);
             } catch (IOException e) { throw new AssertionError(e); }
-            check(SongResources.getMaterializedStatistics().fileCount() == 0, "ZIP video plays without extraction");
+            check(scene.movie.getRetainedMovieBytes() == 0, "Movies do not hold compressed data in the Java heap");
+            check(SongResources.getMaterializedStatistics().fileCount() == 0, "No movie uses the global materialized cache");
         }
         private void next(int phase) { this.phase = phase; deadline = System.nanoTime() + 10_000_000_000L; }
         private void verifySkinPixels() {
@@ -246,16 +280,31 @@ public final class Lwjgl3BgaSkinIntegrationTest {
             }
         }
         private void cleanupScene() {
+            Thread preloaded = null;
+            if (cycle == 0) {
+                var lateMovie = ((VideoProcessor[]) get(scene.bga, "movies"))[2];
+                scene.bga.prepareBGA(14_999);
+                check(get(lateMovie, "movieseek") == null, "Distant video stays unopened before the lookahead");
+                scene.bga.prepareBGA(15_000);
+                preloaded = (Thread) get(lateMovie, "movieseek");
+                check(preloaded != null, "Lookahead opens the late movie before its playback time");
+            }
             int[] textures = ledger.textureNames();
             scene.skin.dispose(); scene.skin.dispose();
             scene.bga.dispose(); scene.bga.dispose();
             scene.movie.dispose();
-            try { scene.worker.join(5000); } catch (InterruptedException e) { throw new AssertionError(e); }
+            try {
+                scene.worker.join(5000);
+                if (preloaded != null) preloaded.join(5000);
+            } catch (InterruptedException e) { throw new AssertionError(e); }
             check(!scene.worker.isAlive(), "Movie worker exits on transition");
+            check(preloaded == null || !preloaded.isAlive(), "Inactive preloaded decoder also exits");
             check(get(scene.worker, "grabber") == null && get(scene.worker, "pixmap") == null
+                    && get(scene.worker, "sparePixmap") == null
                     && get(scene.worker, "movieBytes") == null
                     && get(scene.worker, "converter") == null,
                     "Native grabber/Pixmap and compressed buffers released");
+            check(temporaryMovie == null || Files.notExists(temporaryMovie), "Archived movie's private file was deleted");
             // フォント資源は描画の区切りで解放される。その区切りを先に通してから確かめる(増分生成のページもここで解放される)。
             // Font resources retire at a renderer boundary; pass that boundary first (incremental pages are freed here too).
             drainFontRetirement();
@@ -332,11 +381,24 @@ public final class Lwjgl3BgaSkinIntegrationTest {
         Texture bilinearPattern;
         Method drawObject;
         void initialize(Path fixture, SkinObjectRenderer renderer) throws Exception {
-            var config = new Config(); config.setFrameskip(1);
+            initialize(fixture, renderer, false);
+        }
+
+        void initialize(Path fixture, SkinObjectRenderer renderer, boolean includeLateMovie) throws Exception {
+            var config = new Config();
+            config.setFrameskip(includeLateMovie && fixture.getFileName().toString().contains("compressed") ? 3 : 1);
             bga = new BGAProcessor(config, new PlayerConfig());
-            var model = new BMSModel(); model.setBgaList(new String[] {fixture.getFileName().toString(), "generated-transparent.png"});
+            var model = new BMSModel();
+            String movieName = fixture.getFileName().toString();
             var line = new TimeLine(0, 0, Mode.BEAT_7K.key); line.setBGA(0); line.setLayer(1);
-            model.setAllTimeLine(new TimeLine[] {line});
+            if (includeLateMovie) {
+                model.setBgaList(new String[] {movieName, "generated-transparent.png", "late.avi"});
+                var late = new TimeLine(10, 20_000_000, Mode.BEAT_7K.key); late.setBGA(2);
+                model.setAllTimeLine(new TimeLine[] {line, late});
+            } else {
+                model.setBgaList(new String[] {movieName, "generated-transparent.png"});
+                model.setAllTimeLine(new TimeLine[] {line});
+            }
             bga.setModel(model, SongResources.fromPath(fixture.resolveSibling("synthetic.bms")));
             bga.prepare(null);
             bga.prepareBGA(-1);
@@ -345,6 +407,11 @@ public final class Lwjgl3BgaSkinIntegrationTest {
             movie = (FFmpegProcessor) ((VideoProcessor[]) get(bga, "movies"))[0];
             check(movie != null, "Fixture loaded by production BGA resource path");
             worker = (Thread) get(movie, "movieseek");
+            if (includeLateMovie) {
+                var lateMovie = ((VideoProcessor[]) get(bga, "movies"))[2];
+                check(worker != null && lateMovie != null && get(lateMovie, "movieseek") == null,
+                        "Only the movie due near the start is opened during chart loading");
+            }
             var header = new SkinHeader(); header.setSourceResolution(Resolution.SD); header.setDestinationResolution(Resolution.SD);
             skin = new Skin(header);
             set(skin, "renderer", renderer);

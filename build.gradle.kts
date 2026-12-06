@@ -281,6 +281,7 @@ val regressionClasses = listOf(
     "bms.player.beatoraja.skin.NotesOffsetCenterConfigTest",
     "bms.player.beatoraja.skin.json.NotesOffsetCenterLoaderTest",
     "bms.player.beatoraja.audio.Mp3CompatibilityTest",
+    "bms.player.beatoraja.audio.WavDecodingTest",
     "bms.player.beatoraja.build.CommonsCompatibilityTest",
     "bms.player.beatoraja.build.DatabaseRuntimeCompatibilityTest",
     "bms.player.beatoraja.build.LwjglRuntimeCompatibilityTest",

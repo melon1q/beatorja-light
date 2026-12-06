@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import bms.player.beatoraja.song.SongResource;
 
@@ -79,6 +80,12 @@ final class ArchiveSongResource implements SongResource {
 			return SongArchives.hasDirectory(archive, entryName);
 		}
 		return SongArchives.hasEntry(archive, entryName);
+	}
+
+	Predicate<SongResource> indexEntries() throws IOException {
+		Set<String> entries = new HashSet<>(SongArchives.listEntries(archive));
+		return candidate -> candidate instanceof ArchiveSongResource resource
+				&& archive.equals(resource.archive) && entries.contains(resource.entryName);
 	}
 
 	@Override

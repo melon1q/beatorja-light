@@ -2,13 +2,16 @@ package bms.player.beatoraja.video;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -53,8 +56,10 @@ public class FFmpegProcessor implements VideoProcessor {
 	/**
 	 * 動画再生用スレッド
 	 */
-	private MovieSeekThread movieseek;
+	private volatile MovieSeekThread movieseek;
+	private SongResource resource;
 	private final Object pixmapLock = new Object();
+	private final Object textureLock = new Object();
 
 	private volatile long time;
 	/**
@@ -63,17 +68,33 @@ public class FFmpegProcessor implements VideoProcessor {
 	private volatile ProcessorStatus processorStatus = ProcessorStatus.TEXTURE_INACTIVE;
 
 	public FFmpegProcessor(int fpsd) {
-		this.fpsd = fpsd;
+		this.fpsd = Math.max(1, fpsd);
 	}
 
 	public void create(String filepath) {
 		create(SongResources.fromPath(java.nio.file.Path.of(filepath)));
 	}
 
-	/** Starts decoding from a resource without extracting its containing archive. */
 	public void create(SongResource resource) {
-		movieseek = new MovieSeekThread(resource);
-		movieseek.start();
+		create(resource, true);
+	}
+
+	public void create(SongResource resource, boolean preload) {
+		synchronized (textureLock) {
+			this.resource = resource;
+		}
+		if (preload) preload();
+	}
+
+	/** Opens the decoder in the background ahead of the first playback command. */
+	public void preload() {
+		if (movieseek != null) return;
+		synchronized (textureLock) {
+			if (movieseek == null && processorStatus != ProcessorStatus.DISPOSED && resource != null) {
+				movieseek = new MovieSeekThread(resource);
+				movieseek.start();
+			}
+		}
 	}
 
 	@Override
@@ -91,25 +112,27 @@ public class FFmpegProcessor implements VideoProcessor {
 	}
 	
 	public void play(long time, boolean loop) {
-		if (processorStatus == ProcessorStatus.DISPOSED) return;
 		this.time = time;
-		movieseek.exec(loop ? Command.LOOP : Command.PLAY);
+		preload();
+		MovieSeekThread worker = movieseek;
+		if (worker != null) worker.exec(loop ? Command.LOOP : Command.PLAY);
 	}
 
 	public void stop() {
-		if (processorStatus == ProcessorStatus.DISPOSED) return;
-		movieseek.exec(Command.STOP);
+		MovieSeekThread worker = movieseek;
+		if (worker != null) worker.exec(Command.STOP);
 	}
 
 	@Override
 	public void dispose() {
-		synchronized (pixmapLock) {
+		synchronized (textureLock) {
 			if (processorStatus == ProcessorStatus.DISPOSED) return;
 			processorStatus = ProcessorStatus.DISPOSED;
 			if (movieseek != null) {
 				movieseek.exec(Command.HALT);
 				movieseek = null;
 			}
+			resource = null;
 
 			if (showingtex != null) {
 				showingtex.dispose();
@@ -165,9 +188,14 @@ public class FFmpegProcessor implements VideoProcessor {
 		private volatile long wakeAtMicros = Long.MAX_VALUE;
 
 		private Pixmap pixmap;
+		// Upload owns the detached Pixmap until GL returns; the worker can fill the other one.
+		private Pixmap sparePixmap;
+		private boolean buffersClosed;
 		private boolean uploadPending;
+		private final Runnable upload = this::uploadLatestFrame;
 		private volatile byte[] movieBytes;
 		private File movieFile;
+		private Path temporaryMovie;
 
 		private final SongResource resource;
 		
@@ -185,9 +213,7 @@ public class FFmpegProcessor implements VideoProcessor {
 				if (haltRequested) return;
 				movieFile = resource.localPath().map(Path::toFile).orElse(null);
 				if (movieFile == null) {
-					try (InputStream input = resource.openStream()) {
-						movieBytes = input.readAllBytes();
-					}
+					openStreamResource();
 				}
 				if (haltRequested) return;
 				phase = "initialize";
@@ -203,33 +229,38 @@ public class FFmpegProcessor implements VideoProcessor {
 				Frame frame = null;
 				boolean loop = false;
 				while (!haltRequested) {
-					Command command = null;
+					Command command = commands.pollFirst();
 					final long microtime = time * 1000 + offset;
 					if (eof) {
-						synchronized (pixmapLock) {
+						synchronized (textureLock) {
 							if (processorStatus != ProcessorStatus.DISPOSED) {
 								processorStatus = ProcessorStatus.TEXTURE_INACTIVE;
 							}
 						}
 						waitMillis = -1;
 						phase = "command-wait";
-						command = commands.takeFirst();
-					} else if (microtime >= grabber.getTimestamp()) {
+						if (command == null) command = commands.takeFirst();
+					} else if (command == null && microtime >= grabber.getTimestamp()) {
 						phase = "decode";
-						while (!haltRequested && (microtime >= grabber.getTimestamp() || framecount % fpsd != 0)) {
-							frame = grabDecodedFrame(grabber);
+						while (!haltRequested && commands.isEmpty()
+								&& (microtime >= grabber.getTimestamp() || framecount % fpsd != 0)) {
+							// Reference frames still need decoding. Avoid preparing a JavaCV image
+							// for frames the configured display cadence always discards.
+							frame = (framecount + 1) % fpsd == 0 ? grabDecodedFrame(grabber)
+									: grabber.grabFrame(false, true, false, false, false);
 							if (frame == null) {
 								break;
 							}
 							framecount++;
 							// System.out.println("time : " + grabber.getTimestamp() + " --- " + time);
 						}
-						if (frame == null) {
+						boolean playbackChanging = haltRequested || !commands.isEmpty();
+						if (!playbackChanging && frame == null) {
 							eof = true;
 							if (loop) {
 								commands.offerLast(Command.LOOP);
 							}
-						} else {
+						} else if (!playbackChanging) {
 							phase = "convert";
 							Frame converted = converter.convert(frame);
 							try {
@@ -247,13 +278,13 @@ public class FFmpegProcessor implements VideoProcessor {
 									uploadPending = true;
 								}
 								if (queueUpload) {
-									Gdx.app.postRunnable(this::uploadLatestFrame);
+									Gdx.app.postRunnable(upload);
 								}
 							} catch (Throwable e) {
 								throw new GdxRuntimeException("Couldn't load pixmap from image data", e);
 							}
 						}
-					} else {
+					} else if (command == null) {
 						awaitFrameTime(grabber.getTimestamp() - offset);
 					}
 
@@ -286,10 +317,17 @@ public class FFmpegProcessor implements VideoProcessor {
 			} finally {
 				try {
 					synchronized (pixmapLock) {
+						buffersClosed = true;
 						if (pixmap != null) {
 							pixmap.dispose();
 							pixmap = null;
 						}
+						if (sparePixmap != null) {
+							sparePixmap.dispose();
+							sparePixmap = null;
+						}
+					}
+					synchronized (textureLock) {
 						if (processorStatus != ProcessorStatus.DISPOSED) processorStatus = ProcessorStatus.TEXTURE_INACTIVE;
 					}
 				} catch (Throwable e) {
@@ -306,6 +344,11 @@ public class FFmpegProcessor implements VideoProcessor {
 						catch (Throwable e) { cleanupFailed = true; logFailure("converter-cleanup", e); }
 						converter = null;
 						movieBytes = null;
+						if (temporaryMovie != null) {
+							try { Files.deleteIfExists(temporaryMovie); }
+							catch (IOException e) { cleanupFailed = true; logFailure("movie-file-cleanup", e); }
+							temporaryMovie = null;
+						}
 						synchronized (this) {
 							finished = true;
 							commands.clear();
@@ -340,11 +383,17 @@ public class FFmpegProcessor implements VideoProcessor {
 		}
 
 		private void uploadLatestFrame() {
+			final Pixmap p;
+			synchronized (pixmapLock) {
+				uploadPending = false;
+				p = pixmap;
+				if (p == null) return;
+				pixmap = sparePixmap;
+				sparePixmap = null;
+			}
 			try {
-				synchronized (pixmapLock) {
-					uploadPending = false;
-					final Pixmap p = pixmap;
-					if (p == null || processorStatus == ProcessorStatus.DISPOSED || uploadFailure != null) {
+				synchronized (textureLock) {
+					if (processorStatus == ProcessorStatus.DISPOSED || haltRequested || uploadFailure != null) {
 						return;
 					}
 					preparePixmapForDraw(p);
@@ -364,6 +413,16 @@ public class FFmpegProcessor implements VideoProcessor {
 				logFailure("texture-upload", e);
 				exec(Command.HALT);
 				throw new GdxRuntimeException("Movie texture upload failed: " + resource.displayPath(), e);
+			} finally {
+				synchronized (pixmapLock) {
+					if (buffersClosed) {
+						p.dispose();
+					} else if (pixmap == null) {
+						pixmap = p;
+					} else {
+						sparePixmap = p;
+					}
+				}
 			}
 		}
 
@@ -376,11 +435,31 @@ public class FFmpegProcessor implements VideoProcessor {
 					+ System.lineSeparator() + details, error);
 		}
 
+		private void openStreamResource() throws IOException {
+			// A seekable single-file copy keeps archive videos out of the Java heap.
+			String name = resource.name();
+			int dot = name.lastIndexOf('.');
+			try {
+				temporaryMovie = Files.createTempFile("beatoraja-bga-", dot >= 0 ? name.substring(dot) : ".video");
+			} catch (IOException e) {
+				try (InputStream input = resource.openStream()) {
+					movieBytes = input.readAllBytes();
+				}
+				return;
+			}
+			try (InputStream input = resource.openStream()) {
+				Files.copy(input, temporaryMovie, StandardCopyOption.REPLACE_EXISTING);
+			}
+			movieFile = temporaryMovie.toFile();
+		}
+
 		private void openGrabber() throws Exception {
 			grabber = movieFile != null ? new FFmpegFrameGrabber(movieFile)
 					: new FFmpegFrameGrabber(new ByteArrayInputStream(movieBytes));
 			grabber.setImageMode(ImageMode.RAW);
 			grabber.start();
+			// A valid single stream may report no bitrate. There is no alternative to probe.
+			if (grabber.hasVideo() && grabber.getFormatContext().nb_streams() == 1) return;
 			while (!haltRequested && grabber.getVideoBitrate() < 10) {
 				final int videoStream = grabber.getVideoStream();
 				try {

@@ -53,6 +53,20 @@ public final class ChartScoringPlan {
         return model;
     }
 
+    public synchronized BMSModel decode(ChartDecoder decoder, ChartInformation info, BMSModel model) {
+        adopt(model);
+        if (model.getRandom() == null && selectedRandoms.length == 0) {
+            // Explicit branch playback represents a chart without branches with an empty array.
+            ChartInformation decoded = model.getChartInformation();
+            model.setChartInformation(decoded.source != null
+                    ? new ChartInformation(decoded.source, decoded.lntype, selectedRandoms.clone())
+                    : new ChartInformation(decoded.path, decoded.lntype, selectedRandoms.clone()));
+            return model;
+        }
+        if (java.util.Arrays.equals(selectedRandoms, model.getRandom())) return model;
+        return decode(decoder, info);
+    }
+
     public synchronized void adopt(BMSModel model) {
         if (selectedRandoms == null) selectedRandoms = model.getRandom() != null ? model.getRandom().clone() : new int[0];
     }

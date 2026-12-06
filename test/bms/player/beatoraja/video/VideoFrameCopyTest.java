@@ -7,7 +7,7 @@ import com.badlogic.gdx.utils.GdxNativesLoader;
 import org.bytedeco.javacv.Frame;
 import bms.player.beatoraja.song.SongResources;
 
-/** Padded/odd-width frame copies without an OpenGL context or external video. */
+/** Packed and padded BGR24 copies without an OpenGL context or external video. */
 public final class VideoFrameCopyTest {
     public static void main(String[] args) throws Exception {
         GdxNativesLoader.load();
@@ -17,10 +17,11 @@ public final class VideoFrameCopyTest {
         copy.setAccessible(true);
         var prepare = worker.getClass().getDeclaredMethod("preparePixmapForDraw", Pixmap.class);
         prepare.setAccessible(true);
-        for (int channels : new int[] {3, 4}) {
+        final int channels = 3; // BgrFrameConverter always emits BGR24.
+        for (int padding : new int[] {0, 14}) {
             var frame = new Frame();
             frame.imageWidth = 66; frame.imageHeight = 7; frame.imageChannels = channels;
-            frame.imageStride = 66 * channels + 14;
+            frame.imageStride = 66 * channels + padding;
             var bytes = ByteBuffer.allocateDirect(frame.imageStride * frame.imageHeight);
             frame.image = new java.nio.Buffer[] {bytes};
             for (int i = 0; i < bytes.capacity(); i++) bytes.put(i, (byte) 0xee);
@@ -45,7 +46,7 @@ public final class VideoFrameCopyTest {
             } finally { pixmap.dispose(); }
         }
         processor.dispose();
-        System.out.println("VideoFrameCopyTest passed (odd width, padded RGB/RGBA stride, repeated upload bounds)");
+        System.out.println("VideoFrameCopyTest passed (packed/padded BGR24, repeated upload bounds)");
     }
     private static void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
 }

@@ -163,11 +163,34 @@ public final class FFmpegColdStartTest {
         }
         System.out.println("Queued uploads after three decoded batches: " + (1 + uploads.size()));
         check(uploads.isEmpty(), "Only one callback may be pending while newer frames overwrite its Pixmap");
-        first.run();
-        check(number(worker, "uploadCount") == 1 && processor.getFrame(600) != null, "Held callback uploads the current Pixmap once");
-        processor.getFrame(850);
-        Runnable next = uploads.poll(5, TimeUnit.SECONDS);
-        check(next != null, "A new frame queues after the previous upload");
+        var enteredUpload = new java.util.concurrent.CountDownLatch(1);
+        var releaseUpload = new java.util.concurrent.CountDownLatch(1);
+        GL20 delegate = Gdx.gl;
+        Gdx.gl = Gdx.gl20 = (GL20) Proxy.newProxyInstance(GL20.class.getClassLoader(), new Class<?>[]{GL20.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("glTexImage2D")) {
+                        enteredUpload.countDown();
+                        check(releaseUpload.await(10, TimeUnit.SECONDS), "Release the blocked GL upload");
+                    }
+                    try { return method.invoke(delegate, args); }
+                    catch (InvocationTargetException e) { throw e.getCause(); }
+                });
+        var upload = new java.util.concurrent.FutureTask<Void>(first, null);
+        var uploadThread = new Thread(upload, "blocking-test-upload");
+        uploadThread.start();
+        Runnable next;
+        try {
+            check(enteredUpload.await(5, TimeUnit.SECONDS), "First upload entered GL");
+            processor.getFrame(850);
+            next = uploads.poll(5, TimeUnit.SECONDS);
+            check(next != null, "Decoder publishes the next Pixmap while GL is still uploading");
+        } finally {
+            releaseUpload.countDown();
+            uploadThread.join(5000);
+            Gdx.gl = Gdx.gl20 = delegate;
+        }
+        upload.get(1, TimeUnit.SECONDS);
+        check(number(worker, "uploadCount") == 1 && processor.getFrame(850) != null, "Held callback uploads its Pixmap once");
         next.run();
         check(number(worker, "uploadCount") == 2, "New upload completes");
         processor.dispose();

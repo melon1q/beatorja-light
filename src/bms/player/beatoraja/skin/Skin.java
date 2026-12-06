@@ -723,7 +723,8 @@ public class Skin {
 		private void setFilter(Texture image) {
 			textureWidth = image.getWidth();
 			textureHeight = image.getHeight();
-			if(type == TYPE_LINEAR || type == TYPE_FFMPEG || type == TYPE_DISTANCE_FIELD) {
+			if ((type == TYPE_LINEAR || type == TYPE_FFMPEG || type == TYPE_DISTANCE_FIELD)
+					&& (image.getMinFilter() != TextureFilter.Linear || image.getMagFilter() != TextureFilter.Linear)) {
 				image.setFilter(TextureFilter.Linear, TextureFilter.Linear);
 			}
 		}

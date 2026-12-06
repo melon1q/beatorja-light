@@ -197,44 +197,15 @@ public abstract class PCM<T> {
 								StreamUtils.copyStream(input, output);
 								pcm = ByteBuffer.wrap(output.getBuffer()).order(ByteOrder.LITTLE_ENDIAN);
 								pcm.limit(output.size());
+								if (input.type == 1 && bitsPerSample == 32) {
+									for (int i = 0; i <= pcm.limit() - 4; i += 4) {
+										pcm.putFloat(i, pcm.getInt(i) * 0x1.0p-31f);
+									}
+								}
 							}
 						}
 						// mp3
-						case 85 -> {
-							try {
-								Bitstream bitstream = new Bitstream(new ByteArrayInputStream(
-										StreamUtils.copyStreamToByteArray(input, input.dataRemaining)));
-								ByteArrayOutputStream output = new ByteArrayOutputStream(4096);
-								MP3Decoder decoder = new MP3Decoder();
-								OutputBuffer outputBuffer = null;
-								while (true) {
-									Header header = bitstream.readFrame();
-									if (header == null)
-										break;
-									if (outputBuffer == null) {
-										channels = header.mode() == Header.SINGLE_CHANNEL ? 1 : 2;
-										outputBuffer = new OutputBuffer(channels, false);
-										decoder.setOutputBuffer(outputBuffer);
-										sampleRate = header.getSampleRate();
-									}
-									try {
-										decoder.decodeFrame(header, bitstream);
-									} catch (Exception ignored) {
-										// JLayer's decoder throws
-										// ArrayIndexOutOfBoundsException
-										// sometimes!?
-									}
-									bitstream.closeFrame();
-									output.write(outputBuffer.getBuffer(), 0, outputBuffer.reset());
-								}
-								bitstream.close();
-								byte[] bytes = output.toByteArray();
-								pcm = getDirectByteBuffer(bytes.length).put(bytes);
-								bitsPerSample = 16;
-							} catch (BitstreamException e) {
-								e.printStackTrace();
-							}
-						}
+						case 85 -> loadMP3(input);
 					default -> throw new IOException(name + " unsupported WAV format ID : " + input.type);
 					}
 				} catch (Throwable e) {
@@ -264,38 +235,7 @@ public abstract class PCM<T> {
 				} catch (Throwable ex) {
 				}
 			} else if (lowerName.endsWith(".mp3")) {
-				// mp3
-				try {
-					Bitstream bitstream = new Bitstream(new BufferedInputStream(source));
-					ByteArrayOutputStream output = new ByteArrayOutputStream(4096);
-					MP3Decoder decoder = new MP3Decoder();
-					OutputBuffer outputBuffer = null;
-					while (true) {
-						Header header = bitstream.readFrame();
-						if (header == null)
-							break;
-						if (outputBuffer == null) {
-							channels = header.mode() == Header.SINGLE_CHANNEL ? 1 : 2;
-							outputBuffer = new OutputBuffer(channels, false);
-							decoder.setOutputBuffer(outputBuffer);
-							sampleRate = header.getSampleRate();
-						}
-						try {
-							decoder.decodeFrame(header, bitstream);
-						} catch (Exception ignored) {
-							// JLayer's decoder throws
-							// ArrayIndexOutOfBoundsException
-							// sometimes!?
-						}
-						bitstream.closeFrame();
-						output.write(outputBuffer.getBuffer(), 0, outputBuffer.reset());
-					}
-					bitstream.close();
-					byte[] bytes = output.toByteArray();
-					pcm = getDirectByteBuffer(bytes.length).put(bytes);
-					bitsPerSample = 16;
-				} catch (Throwable ex) {
-				}
+				loadMP3(new BufferedInputStream(source));
 			} else if (lowerName.endsWith(".flac")) {
 				// flac
 				try {
@@ -327,13 +267,14 @@ public abstract class PCM<T> {
 				throw new IOException(name + " : can't convert to PCM");
 			}
 			
+			byte silence = bitsPerSample == 8 && lowerName.endsWith(".wav") ? (byte) 0x80 : 0;
 			int bytes = pcm.limit();
 			bytes -= bytes % (channels > 1 ? bitsPerSample / 4 : bitsPerSample / 8);
 //			final int orgbytes = bytes;
 			while(bytes > channels * bitsPerSample / 8) {
 				boolean zero = true;
 				for(int i = 0;i < channels * bitsPerSample / 8;i++){
-					zero &= (pcm.get(bytes - i - 1) == 0x00);
+					zero &= (pcm.get(bytes - i - 1) == silence);
 				}
 				if(zero) {
 					bytes -= channels * bitsPerSample / 8;
@@ -354,6 +295,45 @@ public abstract class PCM<T> {
 			convertToDriverFormat();
 			
 //			System.out.println(p.getFileName().toString() + " - " + sampleRate + " Hz, " + bitsPerSample + " bits, " + channels + " channels");
+		}
+
+		private void loadMP3(InputStream source) throws IOException {
+			Bitstream bitstream = new Bitstream(source);
+			try {
+				OptimizedByteArrayOutputStream output = new OptimizedByteArrayOutputStream(4096);
+				MP3Decoder decoder = new MP3Decoder();
+				OutputBuffer outputBuffer = null;
+				while (true) {
+					Header header = bitstream.readFrame();
+					if (header == null)
+						break;
+					if (outputBuffer == null) {
+						channels = header.mode() == Header.SINGLE_CHANNEL ? 1 : 2;
+						outputBuffer = new OutputBuffer(channels, false);
+						decoder.setOutputBuffer(outputBuffer);
+						sampleRate = header.getSampleRate();
+					}
+					try {
+						decoder.decodeFrame(header, bitstream);
+					} catch (Exception ignored) {
+						// JLayer's decoder throws
+						// ArrayIndexOutOfBoundsException
+						// sometimes!?
+					}
+					bitstream.closeFrame();
+					output.write(outputBuffer.getBuffer(), 0, outputBuffer.reset());
+				}
+				pcm = getDirectByteBuffer(output.size()).put(output.getBuffer(), 0, output.size());
+				bitsPerSample = 16;
+			} catch (BitstreamException e) {
+				throw new IOException("MP3 decoding failed", e);
+			} finally {
+				try {
+					bitstream.close();
+				} catch (BitstreamException e) {
+					throw new IOException("Closing MP3 stream failed", e);
+				}
+			}
 		}
 
 		private void convertToDriverFormat() {
@@ -492,7 +472,7 @@ public abstract class PCM<T> {
 
 				bitsPerSample = read() & 0xff | (read() & 0xff) << 8;
 
-				skipFully(fmtChunkLength - 16);
+				skipFully(fmtChunkLength - 16 + (fmtChunkLength & 1));
 
 				dataRemaining = seekToChunk('d', 'a', 't', 'a');
 			} catch (Throwable ex) {
@@ -513,6 +493,7 @@ public abstract class PCM<T> {
 				if (found)
 					return chunkLength;
 				skipFully(chunkLength);
+				skipFully(chunkLength & 1);
 			}
 		}
 
@@ -525,14 +506,18 @@ public abstract class PCM<T> {
 			}
 		}
 
+		@Override
 		public int read(byte[] buffer) throws IOException {
-			if (dataRemaining == 0)
-				return -1;
-			int length = Math.min(super.read(buffer), dataRemaining);
-			if (length == -1)
-				return -1;
-			dataRemaining -= length;
-			return length;
+			return read(buffer, 0, buffer.length);
+		}
+
+		@Override
+		public int read(byte[] buffer, int offset, int length) throws IOException {
+			if (length == 0) return 0;
+			if (dataRemaining == 0) return -1;
+			int count = super.read(buffer, offset, Math.min(length, dataRemaining));
+			if (count > 0) dataRemaining -= count;
+			return count;
 		}
 	}
 }

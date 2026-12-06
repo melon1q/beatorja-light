@@ -9,6 +9,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Predicate;
 
 import bms.player.beatoraja.song.SongResource;
 import bms.player.beatoraja.song.SongResources;
@@ -159,6 +160,14 @@ public final class SongArchives {
 
 	static boolean hasEntry(Path archive, String entryName) throws IOException {
 		return listEntries(archive).contains(entryName);
+	}
+
+	/** Takes one lookup snapshot for a batch of file probes in an archive. */
+	public static Predicate<SongResource> indexEntries(SongResource directory) throws IOException {
+		if (!(directory instanceof ArchiveSongResource resource)) {
+			return null;
+		}
+		return resource.indexEntries();
 	}
 
 	static boolean hasDirectory(Path archive, String entryName) throws IOException {
